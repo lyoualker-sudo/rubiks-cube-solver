@@ -298,20 +298,10 @@ export function initTables() {
 /**
  * The shortest solution of `cube` the search finds: phase 1 by iterative deepening to the subgroup <U, D, R2, F2, L2,
  * B2>, then for each phase-1 solution phase 2 inside the moves left. With `first` it stops at its first solution (as
- * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes, stats}; moves
- * null when none fits maxLength.
- *
- * Ablation flags (all default to the kit's behaviour):
- *   dedup: 'off' | 'state' | 'stateface' — skip a phase-1 endpoint whose full phase-2 state (urtodf, urftodlf,
- *          frtobr, parity) was already reached at a shallower or equal depth ('stateface' also keys on the last
- *          move's face, keeping the phase-2 first-move restriction identical).
- *   boundPrune: also prune a phase-1 node when depth + h1 >= bestLen (no completion from it can beat the incumbent).
- *   priority: 'dfs' (process endpoints as the DFS finds them) | 'level' (collect a d1 level's endpoints, sort by
- *          d1 + h2, then process).
- *   firstEntry: when false, also process endpoints whose last phase-1 move is a G1 move (the kit only processes
- *          first-entry endpoints).
+ * cubejs's solve does); otherwise it goes on for shorter ones until `nodes` are spent. {moves, nodes}; moves null when
+ * none fits maxLength.
  */
-export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, dedup = 'off', boundPrune = false, priority = 'dfs', firstEntry = true } = {}) {
+export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } = {}) {
   initTables();
   const flip0 = COORD.flip.get(cube);
   const twist0 = COORD.twist.get(cube);
@@ -327,45 +317,16 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, d
   let bestLen = maxLength + 1;
   let spent = 0;
   let stop = false;
-  let endpoints = 0;
-  let processed = 0;
-  let dedupSkips = 0;
-  let phase2Calls = 0;
-  let phase2Nodes = 0;
-  let boundPrunes = 0;
-  let collected = 0;
-  const seen = new Map();
-  const levelEndpoints = [];
 
   const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
   const dist2 = (urtodf, urftodlf, frtobr, parity) =>
     Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
-
-  /** Phase-2 coordinates of the state reached by `moves` (a path from the scrambled cube). */
-  function coordsOf(moves) {
-    let urftodlf = urftodlf0;
-    let frtobr = frtobr0;
-    let parity = parity0;
-    let urtoul = urtoul0;
-    let ubtodf = ubtodf0;
-    for (let i = 0; i < moves.length; i++) {
-      const m = moves[i];
-      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
-      frtobr = T.FRtoBR[frtobr * 18 + m];
-      parity = PARITY_MOVE[parity][m];
-      urtoul = T.URtoUL[urtoul * 18 + m];
-      ubtodf = T.UBtoDF[ubtodf * 18 + m];
-    }
-    const urtodf = T.merge[urtoul * 336 + ubtodf];
-    return { urtodf, urftodlf, frtobr, parity, last: moves.length === 0 ? 6 : (moves[moves.length - 1] / 3) | 0 };
-  }
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodes) {
       stop = true;
       return false;
     }
-    phase2Nodes++;
     if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
     if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
     const next = NEXT2[last];
@@ -379,23 +340,24 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, d
   }
 
   function startPhase2(d1) {
-    if (stop) return;
-    const c = coordsOf(path.subarray(0, d1));
-    if (dedup !== 'off') {
-      let key = ((c.urtodf * 20160 + c.urftodlf) * 11880 + c.frtobr) * 2 + c.parity;
-      if (dedup === 'stateface') key = key * 6 + c.last;
-      const prev = seen.get(key);
-      if (prev !== undefined && prev <= d1) {
-        dedupSkips++;
-        return;
-      }
-      seen.set(key, d1);
+    let urftodlf = urftodlf0;
+    let frtobr = frtobr0;
+    let parity = parity0;
+    let urtoul = urtoul0;
+    let ubtodf = ubtodf0;
+    for (let i = 0; i < d1; i++) {
+      const m = path[i];
+      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
+      frtobr = T.FRtoBR[frtobr * 18 + m];
+      parity = PARITY_MOVE[parity][m];
+      urtoul = T.URtoUL[urtoul * 18 + m];
+      ubtodf = T.UBtoDF[ubtodf * 18 + m];
     }
-    processed++;
-    const d2min = dist2(c.urtodf, c.urftodlf, c.frtobr, c.parity);
+    const urtodf = T.merge[urtoul * 336 + ubtodf];
+    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    const d2min = dist2(urtodf, urftodlf, frtobr, parity);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      phase2Calls++;
-      if (phase2(d1, d2, c.urtodf, c.urftodlf, c.frtobr, c.parity, c.last)) {
+      if (phase2(d1, d2, urtodf, urftodlf, frtobr, parity, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
         if (first) stop = true;
@@ -411,25 +373,10 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, d
       return;
     }
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (firstEntry === false || depth === 0 || !IN_MOVES2[path[depth - 1]])) {
-        endpoints++;
-        if (priority === 'level') {
-          const p = Array.from(path.subarray(0, depth));
-          const c = coordsOf(p);
-          levelEndpoints.push({ d1: depth, path: p, bound: depth + dist2(c.urtodf, c.urftodlf, c.frtobr, c.parity) });
-          collected++;
-        } else {
-          startPhase2(depth);
-        }
-      }
+      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    const h1 = dist1(flip, twist, slice);
-    if (h1 > togo) return;
-    if (boundPrune && depth + h1 >= bestLen) {
-      boundPrunes++;
-      return;
-    }
+    if (dist1(flip, twist, slice) > togo) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
@@ -439,17 +386,6 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false, d
     }
   }
 
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
-    levelEndpoints.length = 0;
-    phase1(0, d1, flip0, twist0, slice0, 6);
-    if (priority === 'level' && levelEndpoints.length > 0) {
-      levelEndpoints.sort((a, b) => a.bound - b.bound || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-      for (const e of levelEndpoints) {
-        if (stop) break;
-        path.set(e.path);
-        startPhase2(e.d1);
-      }
-    }
-  }
-  return { moves: best, nodes: Math.min(spent, nodes), stats: { endpoints, processed, dedupSkips, phase2Calls, phase2Nodes, phase1Nodes: Math.min(spent, nodes) - phase2Nodes, boundPrunes, collected } };
+  for (let d1 = 0; d1 < bestLen && !stop; d1++) phase1(0, d1, flip0, twist0, slice0, 6);
+  return { moves: best, nodes: Math.min(spent, nodes) };
 }

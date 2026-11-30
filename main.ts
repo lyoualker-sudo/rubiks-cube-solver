@@ -1,111 +1,174 @@
-// P3 final candidate (rubiks-cube-solver-01): the P1 two-phase driver (Phase A
-// incumbent + Phase B four frames: original, inverse, AXIS_R, AXIS_F) plus a
-// Phase C word optimizer: sliding-window replacement by the full 3x3 cubie
-// transform (see opt.mjs). The optimizer is shorten-only, windows 4..8, applied
-// to each case's best word after Phase B; a replacement is kept only if the
-// whole word still replays to solved on the original cube.
-//
-// Measured (2026-11-30, practice + design-1 + design-2, official scorer):
-// the optimizer shortens 1 word in 30 cases (design-1 i003, 19 -> 18,
-// +6,479); everywhere else it changes nothing. It is kept because it is cheap
-// (dict build ~0.2 s once, optimizer ~0.5 s per set) and strictly non-harming:
-// every replacement preserves the full transform and is replay-verified.
-// Larger windows (9,10), platform moves, growth moves and the solver-as-
-// optimizer (W3) were all measured and gave no further gain on the best words;
-// they are NOT included (see work-p3/LOG.md).
-//
-// Everything is budgeted by counted work (search nodes, dict/optimizer
-// expansions), never by the clock, so two runs write byte-identical outputs.
-// No network, no files outside /input and /output.
+// Multi-view two-phase 3x3x3 solver for rubiks-cube-solver-01.
+// Search is Herbert Kociemba's two-phase algorithm as in the kit's two-phase 1.0.0
+// (cubejs 1.3.2, MIT; see NOTICE), run over the 24 rotations of the cube and the
+// inverse cube, first taking a short solution then spending a fixed node budget
+// (never the clock) on shorter ones so two executions match.
+
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Cube, moveName } from './cube.mjs';
+import { Cube, FACES, moveName } from './cube.mjs';
 import { initTables, solve } from './twophase.mjs';
-import { invertCube, invertMoves } from './inv.mjs';
-import { AXIS_R, AXIS_F, solveConjugated } from './axis.mjs';
-import { buildDict, optimizeWord } from './opt.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Total search-node budget for the whole run (tables excluded). Local single-core
-// calibration: 300M nodes run in ~15 s wall including table build, leaving a 4x
-// margin under the 60 s limit.
-const TOTAL_NODES = 300000000;
-const INCUMBENT_CAP = 5000000;
-const INCUMBENT_RETRY = 50000000;
-const SOLVE_OPTS = { first: false, dedup: 'stateface', boundPrune: true };
-// Optimizer budget (counted expansions; measured use is ~35k per 10-case set).
-const OPT_BUDGET = 1000000;
+const CW = [6, 3, 0, 7, 4, 1, 8, 5, 2];
+const CCW = [2, 5, 8, 1, 4, 7, 0, 3, 6];
+const C2 = [8, 7, 6, 5, 4, 3, 2, 1, 0];
+const I9 = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const Fidx = (f: string, n: number) => 9 * FACES.indexOf(f) + n;
+const rotLocal = (rot: number) => (rot === 0 ? I9 : rot === 1 ? CW : rot === 2 ? C2 : CCW);
 
+function makePerm(srcMap: Record<string, string>, twURFDLB: number[]) {
+  const p = new Array<number>(54);
+  for (let fi = 0; fi < 6; fi++) {
+    const dest = FACES[fi];
+    const sl = rotLocal(twURFDLB[fi]);
+    const src = srcMap[dest];
+    for (let i = 0; i < 9; i++) p[Fidx(dest, i)] = Fidx(src, sl[i]);
+  }
+  return p;
+}
+
+const yPerm = makePerm({ U: 'U', R: 'F', F: 'L', D: 'D', L: 'B', B: 'R' }, [3, 0, 0, 1, 0, 0]);
+const xPerm = makePerm({ U: 'F', R: 'R', F: 'D', D: 'B', L: 'L', B: 'U' }, [0, 1, 0, 2, 3, 2]);
+
+function compose(p: number[], q: number[]) {
+  const out = new Array<number>(54);
+  for (let i = 0; i < 54; i++) out[i] = q[p[i]];
+  return out;
+}
+
+function applyPerm(s: string, p: number[]) {
+  let t = '';
+  for (let i = 0; i < 54; i++) t += s[p[i]];
+  return t;
+}
+
+function relabel(s: string) {
+  const map: Record<string, string> = {};
+  for (let i = 0; i < 6; i++) map[s[9 * i + 4]] = FACES[i];
+  let t = '';
+  for (let i = 0; i < 54; i++) t += map[s[i]];
+  return t;
+}
+
+function transform(s: string, p: number[]) {
+  return relabel(applyPerm(s, p));
+}
+
+function classifySingle(s: string) {
+  const solved = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+  if (s === solved) return -1;
+  for (let m = 0; m < 18; m++) if (new Cube().turn(m).toFacelets() === s) return m;
+  return null;
+}
+
+function moveMapOf(p: number[]) {
+  const phi = new Int8Array(18);
+  for (let m = 0; m < 18; m++) {
+    const img = classifySingle(transform(new Cube().turn(m).toFacelets(), p));
+    if (img == null) return null;
+    phi[m] = img;
+  }
+  const ur = new Cube().turn(0).turn(3).toFacelets();
+  const expect = new Cube().turn(phi[0]).turn(phi[3]).toFacelets();
+  if (transform(ur, p) !== expect) return null;
+  return phi;
+}
+
+function invertMoveMap(phi: Int8Array) {
+  const inv = new Int8Array(18);
+  for (let m = 0; m < 18; m++) inv[phi[m]] = m;
+  return inv;
+}
+
+function invertCube(c: Cube) {
+  const inv = new Cube();
+  for (let i = 0; i < 8; i++) {
+    inv.cp[c.cp[i]] = i;
+    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[c.ep[i]] = i;
+    inv.eo[c.ep[i]] = c.eo[i];
+  }
+  return inv;
+}
+
+function invertMoves(moves: number[]) {
+  const out = new Array<number>(moves.length);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[moves.length - 1 - i];
+    out[i] = ((m / 3) | 0) * 3 + (2 - (m % 3));
+  }
+  return out;
+}
+
+type View = { p: number[]; invPhi: Int8Array };
+
+function allViews(): View[] {
+  const views: View[] = [];
+  const seen = new Set<string>();
+  const queue = [Array.from({ length: 54 }, (_, i) => i)];
+  while (queue.length) {
+    const p = queue.pop()!;
+    const key = p.join(',');
+    if (seen.has(key)) continue;
+    const phi = moveMapOf(p);
+    if (phi == null) continue;
+    seen.add(key);
+    views.push({ p, invPhi: invertMoveMap(phi) });
+    queue.push(compose(xPerm, p), compose(yPerm, p));
+  }
+  if (views.length !== 24) throw new Error('expected 24 cube rotations, got ' + views.length);
+  return views;
+}
+
+/** Nodes spent looking for any solution at the current cap, per view and direction. */
+const NODES_FIRST = 400_000;
+/** Nodes spent looking for a strictly shorter solution, per view and direction. */
+const NODES_IMPROVE = 800_000;
+/** Extra nodes on the identity cube and its inverse (often the cheapest deep search). */
+const NODES_HOME = 6_000_000;
+
+function consider(best: number[] | null, moves: number[] | null | undefined): number[] | null {
+  if (!moves) return best;
+  if (!best || moves.length < best.length) return moves;
+  return best;
+}
+
+function searchView(raw: string, v: View, best: number[] | null, nodes: number, first: boolean): number[] | null {
+  const cube = Cube.fromFacelets(transform(raw, v.p));
+  if (cube === null) throw new Error('orientation produced no cube');
+  const cap = best ? (first ? best.length : best.length - 1) : 22;
+  if (cap < 0) return best;
+  const r = solve(cube, { maxLength: cap, nodes, first });
+  if (r.moves) best = consider(best, r.moves.map((m: number) => v.invPhi[m]));
+  const cap2 = best ? (first ? best.length : best.length - 1) : 22;
+  if (cap2 < 0) return best;
+  const r2 = solve(invertCube(cube), { maxLength: cap2, nodes, first });
+  if (r2.moves) best = consider(best, invertMoves(r2.moves).map((m: number) => v.invPhi[m]));
+  return best;
+}
+
+function solveCube(raw: string, views: View[]): number[] {
+  const home = views[0];
+  // A first solution always exists at length 22 on the unrotated cube (house baseline).
+  let best = solve(Cube.fromFacelets(raw)!, { maxLength: 22, first: true }).moves as number[] | null;
+  if (!best) throw new Error('no solution of length 22');
+  best = searchView(raw, home, best, NODES_HOME, false);
+  for (const v of views) best = searchView(raw, v, best, NODES_FIRST, true);
+  for (const v of views) best = searchView(raw, v, best, NODES_IMPROVE, false);
+  if (!best) throw new Error('no solution');
+  return best;
+}
+
+const views = allViews();
 initTables();
-const cubes = [];
 for (const id of readdirSync(I).sort()) {
-  const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-  if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  cubes.push({ id, cube, moves: null });
-}
-
-// Phase A: incumbent for every cube.
-let spent = 0;
-for (const c of cubes) {
-  let r = solve(c.cube, { maxLength: 22, nodes: INCUMBENT_CAP, first: true });
-  spent += r.nodes;
-  if (r.moves === null) {
-    r = solve(c.cube, { maxLength: 22, nodes: INCUMBENT_RETRY, first: true });
-    spent += r.nodes;
-  }
-  if (r.moves === null) {
-    // Last resort: first solution of the inverse cube, mapped back and verified.
-    const inv = invertCube(c.cube);
-    const r2 = solve(inv, { maxLength: 22, nodes: INCUMBENT_RETRY, first: true });
-    spent += r2.nodes;
-    if (r2.moves !== null) {
-      const back = invertMoves(r2.moves);
-      if (c.cube.clone().apply(back).isSolved()) r = { moves: back };
-    }
-  }
-  c.moves = r.moves === null ? [] : r.moves;
-}
-
-// Phase B: remaining budget, equal split over 4 frames per cube.
-const perFrame = Math.max(0, Math.floor((TOTAL_NODES - spent) / (cubes.length * 4)));
-for (const c of cubes) {
-  const cInv = invertCube(c.cube);
-  const attempts = [
-    () => solve(c.cube, { maxLength: 22, nodes: perFrame, ...SOLVE_OPTS }).moves,
-    () => {
-      const r = solve(cInv, { maxLength: 22, nodes: perFrame, ...SOLVE_OPTS });
-      return r.moves === null ? null : invertMoves(r.moves);
-    },
-    () => solveConjugated(c.cube, AXIS_R, (cc) => solve(cc, { maxLength: 22, nodes: perFrame, ...SOLVE_OPTS }).moves),
-    () => solveConjugated(c.cube, AXIS_F, (cc) => solve(cc, { maxLength: 22, nodes: perFrame, ...SOLVE_OPTS }).moves),
-  ];
-  for (const run of attempts) {
-    const moves = run();
-    if (moves !== null && moves.length < c.moves.length && c.cube.clone().apply(moves).isSolved()) {
-      c.moves = moves;
-    }
-  }
-}
-
-// Phase C: word optimization (shorten-only, windows 4..8) on each best word.
-// The dictionary holds all canonical words of length <= 4 (~43k states, ~0.2 s
-// build, ~20 MB); longer replacements come from meet-in-the-middle (x <= 4 from
-// the dict, z enumerated), which is complete for the same maxLen (see opt.mjs).
-// A shorter word is kept only if it replays to solved on the original cube.
-// D5 was measured first (identical scores) but cost ~250 MB of RSS; D4 keeps
-// the same coverage at ~1/12 the memory.
-const { dict } = buildDict(4);
-const optStats = { expansions: 0, lookups: 0, budget: OPT_BUDGET };
-for (const c of cubes) {
-  const r = optimizeWord(c.moves, { dict, dictMax: 4, windows: [4, 5, 6, 7, 8], passes: 4, stats: optStats });
-  if (r.moves.length < c.moves.length && c.cube.clone().apply(r.moves).isSolved()) {
-    c.moves = r.moves;
-  }
-}
-
-for (const c of cubes) {
-  mkdirSync(join(O, c.id), { recursive: true });
-  writeFileSync(join(O, c.id, 'solution.txt'), c.moves.map(moveName).join(' ') + '\n');
+  const cube = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
+  const moves = solveCube(cube, views);
+  mkdirSync(join(O, id), { recursive: true });
+  writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
 }
