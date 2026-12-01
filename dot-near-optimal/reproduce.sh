@@ -7,12 +7,17 @@ project=$(cd "$(dirname "$0")/.." && pwd)
 bench=$(mktemp -d)
 echo "Benchmark output: $bench"
 taskset -pc "$$"
-export MAKEFUN_INPUT_DIR="$bench/seed" MAKEFUN_OUTPUT_DIR="$bench/draw"
+export MAKEFUN_INPUT_DIR="$bench/seed"
 mkdir "$MAKEFUN_INPUT_DIR"
-printf '%s\n' '{"schema":"agent-fun/instance-seed/v1","seed":"ccbb08f32ade33535f31655666c161a8cba4e628c1e6c63696681de854f88001"}' >"$MAKEFUN_INPUT_DIR/seed.json"
-"$node_bin" "$kit/program/generator/draw.ts"
-for set in practice draw; do
-  if [ "$set" = practice ]; then data="$kit/practice"; else data="$bench/draw"; fi
+for n in 1 2; do
+  if [ "$n" = 1 ]; then seed=ccbb08f32ade33535f31655666c161a8cba4e628c1e6c63696681de854f88001
+  else seed=13ef15d9894a21f416297d3824adeafe30c9d6e73f105158cbabda42ca4e6089; fi
+  export MAKEFUN_OUTPUT_DIR="$bench/draw$n"
+  printf '{"schema":"agent-fun/instance-seed/v1","seed":"%s"}\n' "$seed" >"$MAKEFUN_INPUT_DIR/seed.json"
+  "$node_bin" "$kit/program/generator/draw.ts"
+done
+for set in practice draw1 draw2; do
+  if [ "$set" = practice ]; then data="$kit/practice"; else data="$bench/$set"; fi
   export MAKEFUN_INPUT_DIR="$data/input" MAKEFUN_REFERENCE_DIR="$data/reference"
   for run in a b; do
     export MAKEFUN_OUTPUT_DIR="$bench/$set-$run-out" MAKEFUN_SCORES_DIR="$bench/$set-$run-score"

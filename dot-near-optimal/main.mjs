@@ -16,13 +16,13 @@ const searchOptions = {tailDepth: 5, extra: 2, extraTail: 3, slack: 2, comb: tru
 for (const id of ids) {
   const face = readFileSync(join(input, id, 'cube.txt'), 'utf8').trim();
   let best = search.run(face, null, searchOptions).moves;
-  if (!best || best.length > 16) {
-    const fallback = portfolio(face, 'norm4', {budget: 320_000_000, endpoints: 65_000,
-      extraBudget: 70_000_000, extraEndpoints: 30_000}).moves;
+  if (!best || best.length > 17) {
+    const fallback = portfolio(face, 'norm4', {budget: 100_000_000, endpoints: 65_000,
+      extraBudget: 50_000_000, extraEndpoints: 30_000}).moves;
     if (fallback && (!best || fallback.length <= best.length)) best = fallback;
   }
   if (!best) best = emergency(face, 'axesInverse', {budget: 90_000_000, endpoints: 5000}).moves;
-  if (!best || best.length >= 18) {
+  if (!best) {
     best = sandwich(face, best, {tailDepth: 4, lengthCount: 5, maxNodes: 64_000_000}).moves;
   }
   if (!best || applyFace(face, best) !== SOLVED) throw Error('No valid solution for ' + id);
